@@ -1,0 +1,74 @@
+name: Backend CI
+
+on:
+  push:
+    branches: [main, dev]
+    paths: ["backend/**", "database/**", ".github/workflows/backend.yml"]
+  pull_request:
+    paths: ["backend/**", "database/**", ".github/workflows/backend.yml"]
+
+jobs:
+  lint-and-test:
+    name: Lint + tests (SQLite)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - name: flake8
+        run: flake8 app tests run.py setup_db.py
+      - name: pytest
+        run: pytest
+
+  mysql:
+    name: Schema + tests (MySQL 8)
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root-password
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pci-root-password"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      MYSQL_PWD: ci-root-password
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply database/schema.sql
+        run: mysql -h 127.0.0.1 -u root < database/schema.sql
+      - name: Check all tables exist
+        run: |
+          tables=$(mysql -h 127.0.0.1 -u root -N -e "SHOW TABLES" eventhive | sort | tr '\n' ' ')
+          echo "Tables: $tables"
+          for t in attendance clubs event_registrations events notifications token_blocklist users; do
+            echo "$tables" | grep -qw "$t" || { echo "missing table $t"; exit 1; }
+          done
+      - name: Check constraints reject bad data
+        run: mysql -h 127.0.0.1 -u root eventhive < database/tests/constraint_checks.sql
+      - name: Sample data loads and is idempotent
+        run: |
+          mysql -h 127.0.0.1 -u root eventhive < database/sample_data.sql
+          mysql -h 127.0.0.1 -u root -t eventhive < database/sample_data.sql
+      - name: Create test database
+        run: mysql -h 127.0.0.1 -u root -e "CREATE DATABASE eventhive_test"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+      - name: Run backend tests against MySQL
+        working-directory: backend
+        env:
+          TEST_DATABASE_URL: mysql+pymysql://root:ci-root-password@127.0.0.1:3306/eventhive_test?charset=utf8mb4
+        run: |
+          pip install -r requirements-dev.txt
+          pytest
